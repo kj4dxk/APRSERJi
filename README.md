@@ -94,9 +94,9 @@ Every raw packet received and sent, labeled by port and direction. Filter by por
 
 <img src="docs/images/10-tools-packet-monitor.jpg" width="760" alt="Packet monitor">
 
-### Send email
+### Send email or iMessage
 
-Sends an email over APRS through the EMAIL-2 gateway. Messages up to 300 characters are split into numbered parts, and replies come back as APRS messages.
+**Send by** picks the route. **APRS email (gateway)** sends over APRS through the EMAIL-2 gateway, so it works by radio without internet; messages up to 300 characters are split into numbered parts, and replies come back as APRS messages. **Messages (iMessage)** and **Mail** open this device's Messages or Mail app with the text filled in, to send from there over the internet. Those two open even before anything is filled in. The person button beside **To** picks a phone number or email address from Contacts, and the clock button lists recent addresses. The screen asks for Contacts access when it opens, so typing a name in **To** suggests matching people. Typing a callsign offers to look up the email address the ham lists on QRZ.com, using your QRZ.com login (saved in the Keychain; email addresses need a QRZ XML subscription). A login in settings.toml (a `[qrz]` section with `username` and `password`) is used when the Keychain has none; if the two differ, the app asks which to use.
 
 <img src="docs/images/11-tools-send-email.jpg" width="760" alt="Send email">
 
@@ -177,6 +177,8 @@ The feed receives stations around your current GPS fix, your last known GPS fix 
 Under the ranges in the map's settings panel, **View** filters what the map shows: stations, weather stations, objects and items; moving stations only; hiding digipeaters and gateways; stations heard on APRS-IS or RF only; heard within a number of minutes; and within a distance of you. **Always show** takes up to twelve callsigns, such as `KJ4DXK*, KC9KKO*, W9ABC-9` (end with `*` to match any SSID); the field scrolls with the arrow keys. They are added to the APRS-IS filter as a buddy list (`b/`), so their packets arrive even far outside your receive ranges; they bypass the View filters and are marked in yellow. All View settings are kept across restarts.
 
 ### Stations
+
+Search accepts wildcards. For example, KC9* matches a prefix and *-? matches a one-character SSID. Plain text matches anywhere, ignoring case.
 
 A searchable list of everything heard on APRS-IS and RF, filtered by stations, weather or objects and sorted by distance, last heard or callsign. Station details show position, grid square, distance and bearing, movement, the weather report, telemetry (PARM names, UNITs, EQNS scaling and named BITS), owner, path, packet count and PHG coverage, with **Message**, **Show on map** and **WHO-IS**.
 

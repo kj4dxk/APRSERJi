@@ -1,4 +1,7 @@
 import AprsCore
+#if os(macOS)
+import AppKit
+#endif
 import Charts
 import CoreLocation
 import SwiftUI
@@ -15,7 +18,7 @@ enum ToolPage: String, CaseIterable, Hashable {
         case .objects: return "Objects, items & bulletins"
         case .beaconJournal: return "Beacon journal"
         case .packetMonitor: return "Packet monitor"
-        case .email: return "Send email"
+        case .email: return "Send email or iMessage"
         case .frequencies: return "Frequencies"
         case .platforms: return "Platforms (radios & software)"
         case .dx: return "RF DX"
@@ -96,7 +99,7 @@ struct ToolsView: View {
         case .packetMonitor: PacketMonitorView(core: core)
         case .email: EmailView(core: core)
         case .frequencies: FrequencyView(stations: stations, origin: origin, onShowOnMap: onShowOnMap)
-        case .platforms: PlatformsView(stations: stations, onShowOnMap: onShowOnMap)
+        case .platforms: PlatformsView(core: core, stations: stations, onShowOnMap: onShowOnMap)
         case .dx: DxView(core: core, onShowOnMap: onShowOnMap)
         case .history: HistoryView(core: core, telemetry: telemetry, onShowOnMap: onShowOnMap)
         case .satellites: SatellitesView(core: core, observer: origin)
@@ -171,7 +174,7 @@ struct PacketMonitorView: View {
             }
         }
         .navigationTitle("Packet monitor")
-        .searchable(text: $search, prompt: "Callsign or text")
+        .alwaysSearchable(text: $search, prompt: "Callsign or text (* ? wildcards)")
         .task {
             while !Task.isCancelled {
                 if !paused { refresh() }
@@ -181,10 +184,10 @@ struct PacketMonitorView: View {
     }
 
     private func refresh() {
-        let q = search.uppercased()
+        let query = SearchPattern(search)
         shown = core.packetLogEntries.filter { e in
             (port == "All" || e.port == port) && (direction == "Both" || e.direction == direction) &&
-                (q.isEmpty || e.line.uppercased().contains(q))
+                query.matches(e.line)
         }.suffix(1000)
     }
 
@@ -215,37 +218,293 @@ struct BeaconJournalView: View {
     }
 }
 
+/** How Send email sends: over APRS through an email gateway, or with this device's Messages or Mail app. */
+enum SendRoute: String, CaseIterable, Identifiable {
+    case aprs, messages, mail
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .aprs: return "APRS email (gateway)"
+        case .messages: return "Messages (iMessage)"
+        case .mail: return "Mail"
+        }
+    }
+}
+
 struct EmailView: View {
     let core: AppleAprs
     @AppStorage("callsign") private var callsign = ""
     @AppStorage("emailGateway") private var gateway = "EMAIL-2"
+    @AppStorage("emailRoute") private var routeRaw = SendRoute.aprs.rawValue
     @State private var address = ""
     @State private var bodyText = ""
     @State private var result: String?
+    @AppStorage(RecentAddresses.key) private var recentStore = ""
+    @AppStorage(QRZAccount.userKey) private var qrzUser = ""
+    @State private var qrzPassword = ""
+    @State private var qrzSaved = QRZAccount.isConfigured
+    @State private var qrzStatus: String?
+    @State private var qrzBusy = false
+    /** Set when the Keychain's and settings.toml's QRZ.com logins differ: the two user names, to ask which to use. */
+    @State private var qrzConflict: (keychain: String, toml: String)?
+    @State private var qrzPendingLookup: String?
+    /** The address last filled in from a suggestion, so the suggestions hide until the text changes again. */
+    @State private var picked = ""
+    @ObservedObject private var contacts = ContactDirectory.shared
+    @Environment(\.openURL) private var openURL
+
+    private var route: SendRoute { SendRoute(rawValue: routeRaw) ?? .aprs }
 
     var body: some View {
         Form {
-            TextField("To (email address)", text: $address)
-            TextField("Message", text: $bodyText, axis: .vertical).lineLimit(3...8)
-            Text("\(bodyText.count)/300").font(.caption).foregroundStyle(.secondary)
-            TextField("Gateway", text: $gateway)
-            Button("Send") {
-                Task {
-                    let ok = (try? await core.email(account: normalizedCallsign(callsign), gateway: gateway, address: address, body: bodyText))?.boolValue ?? false
-                    result = ok ? "Queued in Messages (to \(gateway))." : "Check the address and text (up to 300 printable characters, no { | ~)."
-                    if ok { bodyText = "" }
-                }
+            Picker("Send by", selection: $routeRaw) {
+                ForEach(SendRoute.allCases) { Text($0.title).tag($0.rawValue) }
             }
-            .disabled(address.isEmpty || bodyText.isEmpty || callsign.isEmpty)
+            .pickerStyle(.menu)
+            .onChange(of: routeRaw) { _, _ in result = nil }
+            HStack {
+                TextField(route == .messages ? "To (phone number or Apple Account email)" : "To (email address)", text: $address)
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .keyboardType(route == .messages ? .default : .emailAddress)
+                    #endif
+                let recent = RecentAddresses.list(recentStore).filter { route == .messages || $0.contains("@") }
+                if !recent.isEmpty {
+                    Menu {
+                        ForEach(recent, id: \.self) { item in Button(item) { address = item } }
+                        Divider()
+                        Button("Clear recent addresses", role: .destructive) { recentStore = "" }
+                    } label: {
+                        Image(systemName: "clock.arrow.circlepath")
+                    }
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("Recent addresses")
+                }
+                ContactPickerButton(field: route == .messages ? .phoneOrEmail : .email) { choose($0) }
+            }
+            suggestions
+            TextField("Message", text: $bodyText, axis: .vertical).lineLimit(3...8)
+            if route == .aprs {
+                Text("\(bodyText.count)/300").font(.caption).foregroundStyle(.secondary)
+                TextField("Gateway", text: $gateway)
+            }
+            Button(route == .aprs ? "Send" : "Open in \(route == .messages ? "Messages" : "Mail")") { send() }
+                // Messages and Mail open even with nothing filled in: the recipient and text can be chosen there.
+                .disabled(route == .aprs && (address.trimmingCharacters(in: .whitespaces).isEmpty
+                                             || bodyText.isEmpty || callsign.isEmpty))
             if let result { Text(result).font(.caption) }
             Section {
-                Text("Long messages are split into numbered parts, each carrying the address. EMAIL-2 replies come back as messages; they need a verified login or a radio port.")
+                switch route {
+                case .aprs:
+                    Text("Sent over APRS, so it works by radio without internet. Long messages are split into numbered parts, each carrying the address. EMAIL-2 replies come back as messages; they need a verified login or a radio port.")
+                case .messages:
+                    Text("Opens Messages with the text filled in; Messages sends it as an iMessage, or as a text if the recipient doesn't use iMessage. Needs internet or cell service, not APRS.")
+                case .mail:
+                    Text("Opens Mail with the text filled in, to send from your own email account. Needs internet, not APRS.")
+                }
+            }
+            .font(.caption).foregroundStyle(.secondary)
+            qrzLogin
+        }
+        .formStyle(.grouped)
+        .navigationTitle("Send email or iMessage")
+        .task {
+            checkQRZConflict()
+            await contacts.prepare()
+        }
+        .alert("Which QRZ.com login?", isPresented: Binding(get: { qrzConflict != nil },
+                                                           set: { if !$0 { qrzConflict = nil } })) {
+            Button("Keychain (\(qrzConflict?.keychain ?? ""))") {
+                QRZAccount.keepKeychain()
+                resolvedQRZConflict()
+            }
+            Button("settings.toml (\(qrzConflict?.toml ?? ""))") {
+                QRZAccount.useTOML()
+                resolvedQRZConflict()
+            }
+            Button("Cancel", role: .cancel) { qrzPendingLookup = nil }
+        } message: {
+            Text("The QRZ.com login saved in the Keychain differs from the one in settings.toml. Choosing settings.toml copies it into the Keychain; keeping the Keychain's isn't asked again unless settings.toml changes.")
+        }
+    }
+
+    /** Asks which login to use when the Keychain's and settings.toml's differ. Returns true when it asked. */
+    @discardableResult
+    private func checkQRZConflict() -> Bool {
+        guard let conflict = QRZAccount.conflict else { return false }
+        qrzConflict = (conflict.keychain.username, conflict.toml.username)
+        return true
+    }
+
+    private func resolvedQRZConflict() {
+        qrzConflict = nil
+        qrzSaved = QRZAccount.isConfigured
+        qrzUser = QRZAccount.username
+        if let call = qrzPendingLookup {
+            qrzPendingLookup = nil
+            lookUpOnQRZ(call)
+        }
+    }
+
+    private var qrzSource: String {
+        if QRZAccount.keychainLogin != nil { return " (saved)" }
+        if QRZAccount.tomlLogin != nil { return " (from settings.toml)" }
+        return ""
+    }
+
+    /** The callsign typed in To (without its SSID), when it looks like one and isn't an address. */
+    private var typedCallsign: String? {
+        let text = address.trimmingCharacters(in: .whitespaces).uppercased()
+        guard !text.contains("@"), text.range(of: #"^[A-Z0-9]{1,3}[0-9][A-Z]{1,4}(-[0-9]{1,2})?$"#,
+                                                options: .regularExpression) != nil else { return nil }
+        return String(text.split(separator: "-").first ?? "")
+    }
+
+    /** People from Contacts matching what's typed in To, and a QRZ.com lookup when it's a callsign. */
+    @ViewBuilder private var suggestions: some View {
+        let typed = address.trimmingCharacters(in: .whitespaces)
+        if !typed.isEmpty, typed != picked {
+            ForEach(contacts.matches(typed, emailOnly: route != .messages)) { entry in
+                Button { choose(entry.value) } label: {
+                    HStack {
+                        Image(systemName: entry.isEmail ? "envelope" : "phone").foregroundStyle(.secondary)
+                        Text(entry.name.isEmpty ? entry.value : entry.name)
+                        Spacer()
+                        if !entry.name.isEmpty { Text(entry.value).foregroundStyle(.secondary) }
+                    }
+                    .font(.callout)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            if let call = typedCallsign {
+                Button { lookUpOnQRZ(call) } label: {
+                    HStack {
+                        Image(systemName: "magnifyingglass")
+                        Text(qrzSaved ? "Look up \(call)'s email on QRZ.com" : "Log in to QRZ.com below to look up \(call)")
+                        if qrzBusy { Spacer(); ProgressView().controlSize(.small) }
+                    }
+                    .font(.callout)
+                }
+                .buttonStyle(.borderless)
+                .disabled(!qrzSaved || qrzBusy)
+            }
+        }
+        if !contacts.canRead && contacts.access != .notDetermined {
+            Text("Contacts access is off, so typing doesn't suggest people; the Contacts button still works. Turn it on in System Settings or Settings › Privacy & Security › Contacts.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        if let qrzStatus { Text(qrzStatus).font(.caption).foregroundStyle(.secondary) }
+    }
+
+    /** The QRZ.com login, kept in the Keychain, used to look up a callsign's email address. */
+    private var qrzLogin: some View {
+        Section {
+            DisclosureGroup("QRZ.com login" + (qrzSaved ? qrzSource : "")) {
+                if QRZAccount.keychainLogin == nil, let toml = QRZAccount.tomlLogin {
+                    Text("Using the login in settings.toml ([qrz] username \(toml.username)). Save one here to keep it in the Keychain instead.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                TextField("QRZ.com user name", text: $qrzUser)
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                SecureField(QRZAccount.keychainLogin != nil ? "Password (saved; type to replace)" : "Password", text: $qrzPassword)
+                HStack {
+                    Button("Save") {
+                        if QRZAccount.save(username: qrzUser, password: qrzPassword) {
+                            qrzPassword = ""
+                            qrzSaved = true
+                            qrzStatus = "QRZ.com login saved."
+                        } else {
+                            qrzStatus = "Couldn't save the QRZ.com password in the Keychain."
+                        }
+                    }
+                    .disabled(qrzUser.trimmingCharacters(in: .whitespaces).isEmpty || qrzPassword.isEmpty)
+                    if QRZAccount.keychainLogin != nil {
+                        Button("Forget", role: .destructive) {
+                            QRZAccount.forget()
+                            qrzSaved = QRZAccount.isConfigured
+                            qrzStatus = qrzSaved ? "Keychain login removed; the login in settings.toml is used now."
+                                                 : "QRZ.com login removed."
+                        }
+                    }
+                }
+                Text("Type a callsign in To to look up the email address the ham lists on QRZ.com. Email addresses come only with a QRZ XML Logbook Data subscription. The password stays in the Keychain on this device; a [qrz] username and password in settings.toml are used when the Keychain has none.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
-        .formStyle(.grouped)
-        .navigationTitle("Send email")
     }
+
+    private func choose(_ value: String) {
+        address = value
+        picked = value
+        qrzStatus = nil
+    }
+
+    private func lookUpOnQRZ(_ call: String) {
+        if checkQRZConflict() {
+            qrzPendingLookup = call
+            return
+        }
+        qrzBusy = true
+        qrzStatus = nil
+        Task {
+            do {
+                let entry = try await QRZClient.shared.lookup(call)
+                if let email = entry.email {
+                    choose(email)
+                    qrzStatus = "\(entry.callsign)\(entry.name.isEmpty ? "" : " (\(entry.name))") on QRZ.com: \(email)"
+                } else {
+                    qrzStatus = "QRZ.com has no email address for \(entry.callsign)\(entry.name.isEmpty ? "" : " (\(entry.name))"). It needs a QRZ XML subscription, and the ham must list one."
+                }
+            } catch {
+                qrzStatus = error.localizedDescription
+            }
+            qrzBusy = false
+        }
+    }
+
+    private func send() {
+        let to = address.trimmingCharacters(in: .whitespaces)
+        recentStore = RecentAddresses.adding(to, to: recentStore)
+        switch route {
+        case .aprs:
+            Task {
+                let ok = (try? await core.email(account: normalizedCallsign(callsign), gateway: gateway, address: to, body: bodyText))?.boolValue ?? false
+                result = ok ? "Queued in Messages (to \(gateway))." : "Check the address and text (up to 300 printable characters, no { | ~)."
+                if ok { bodyText = "" }
+            }
+        case .messages:
+            #if os(macOS)
+            if let service = NSSharingService(named: .composeMessage), service.canPerform(withItems: [bodyText]) {
+                if !to.isEmpty { service.recipients = [to] }
+                service.perform(withItems: [bodyText])
+                result = "Opened in Messages; press Return there to send."
+            } else {
+                result = "Messages isn't available on this Mac."
+            }
+            #else
+            open(ComposeURL.messages(to: to, body: bodyText), app: "Messages")
+            #endif
+        case .mail:
+            let subject = callsign.isEmpty ? "APRSERJi" : "From \(normalizedCallsign(callsign))"
+            open(ComposeURL.mail(to: to, subject: subject, body: bodyText),
+                 app: "Mail")
+        }
+    }
+
+    private func open(_ url: URL?, app: String) {
+        guard let url else { result = "Check the address."; return }
+        openURL(url) { accepted in
+            result = accepted ? "Opened in \(app); send it from there." : "\(app) isn't available on this device."
+        }
+    }
+
+
 }
 
 struct FrequencyView: View {
@@ -289,28 +548,50 @@ struct FrequencyView: View {
     }
 }
 
+/**
+ Stations grouped by the radio or software that sent them. Besides the stations heard since launch, it lists
+ those in the station archive from the last day, so the list survives a restart; the search field stays in view.
+ */
 struct PlatformsView: View {
+    let core: AppleAprs
     let stations: [StationDetail]
     let onShowOnMap: (CLLocationCoordinate2D, String?) -> Void
     @State private var search = ""
+    @State private var archived: [StationDetail] = []
+
+    /** Live stations first; archived ones only for callsigns not heard since launch. */
+    private var all: [StationDetail] {
+        let live = Set(stations.map(\.callsign))
+        return stations + archived.filter { !live.contains($0.callsign) }
+    }
 
     var body: some View {
-        let groups = Dictionary(grouping: stations.filter { search.isEmpty || ($0.platform ?? "").localizedCaseInsensitiveContains(search) || $0.callsign.localizedCaseInsensitiveContains(search.uppercased()) }) { $0.platform ?? "Unknown (\($0.destination))" }
+        let query = SearchPattern(search)
+        let groups = Dictionary(grouping: all.filter { query.matches($0.platform ?? "") || query.matches($0.callsign) }) { $0.platform ?? "Unknown (\($0.destination))" }
         List {
             ForEach(groups.keys.sorted { (groups[$0]?.count ?? 0) > (groups[$1]?.count ?? 0) }, id: \.self) { platform in
                 DisclosureGroup("\(platform) — \(groups[platform]?.count ?? 0)") {
-                    ForEach(groups[platform] ?? [], id: \.callsign) { s in
+                    ForEach((groups[platform] ?? []).sorted { $0.callsign < $1.callsign }, id: \.callsign) { s in
                         Button("\(s.callsign)  \(s.destination)") { onShowOnMap(s.coordinate, s.callsign) }.buttonStyle(.plain)
                     }
                 }
             }
         }
-        .searchable(text: $search, prompt: "Platform or callsign")
+        .overlay {
+            if all.isEmpty {
+                ContentUnavailableView("No stations yet", systemImage: "cpu",
+                                       description: Text("Stations heard in the last day are listed by the radio or software that sent them."))
+            } else if groups.isEmpty {
+                ContentUnavailableView.search(text: search)
+            }
+        }
+        .alwaysSearchable(text: $search, prompt: "Platform or callsign (* ? wildcards)")
         .navigationTitle("Platforms")
         .safeAreaInset(edge: .bottom) {
             Text("Device identification © aprs.fi / OH7LZB, CC BY-SA 2.0 (github.com/aprsorg/aprs-deviceid)")
                 .font(.caption2).foregroundStyle(.secondary).padding(4)
         }
+        .task { archived = (try? await core.recentArchivedStations(minutes: 1440)) ?? [] }
     }
 }
 
@@ -351,10 +632,10 @@ struct HistoryView: View {
     @State private var search = ""
 
     var body: some View {
-        List(calls.filter { search.isEmpty || $0.contains(search.uppercased()) }, id: \.self) { call in
+        List(calls.filter { SearchPattern(search).matches($0) }, id: \.self) { call in
             NavigationLink(call) { HistoryDetail(core: core, callsign: call, report: telemetry[call], onShowOnMap: onShowOnMap) }
         }
-        .searchable(text: $search)
+        .alwaysSearchable(text: $search, prompt: "Callsign (* ? wildcards)")
         .navigationTitle("Station history")
         .task { calls = (try? await core.archivedCallsigns()) ?? [] }
     }
@@ -707,5 +988,19 @@ struct ImportedLayersView: View {
                 problem = nil
             }
         }
+    }
+}
+
+extension View {
+    /**
+     A search field that stays in view. On iPhone and iPad a list's search field otherwise hides until the list
+     is pulled down (and again when it scrolls), which makes it look missing; the Mac always shows it.
+     */
+    func alwaysSearchable(text: Binding<String>, prompt: String) -> some View {
+        #if os(iOS)
+        searchable(text: text, placement: .navigationBarDrawer(displayMode: .always), prompt: Text(prompt))
+        #else
+        searchable(text: text, prompt: Text(prompt))
+        #endif
     }
 }
